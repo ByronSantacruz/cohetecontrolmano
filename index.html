@@ -1,0 +1,797 @@
+<!DOCTYPE html> 
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Juego con MediaPipe Hands - Mejor detección y velocidad</title>
+  <style>
+    body {
+      margin: 0;
+      overflow: hidden;
+      background: black;
+      font-family: Arial, sans-serif;
+      color: white;
+      user-select: none;
+    }
+    canvas {
+      position: absolute;
+      top: 0; left: 0;
+      background: black;
+      /* Tamaño fijo para mejorar rendimiento */
+      width: 640px;
+      height: 480px;
+      image-rendering: pixelated;
+      z-index: 0;
+    }
+    video {
+      display: none;
+    }
+    #gameOverScreen {
+      position: fixed;
+      top: 0; left: 0;
+      width: 100vw; height: 100vh;
+      background: rgba(0,0,0,0.85);
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+      font-size: 3rem;
+      z-index: 10;
+      display: none;
+    }
+    #restartBtn {
+      margin-top: 20px;
+      font-size: 1.5rem;
+      padding: 10px 20px;
+      cursor: pointer;
+      background: #f44336;
+      border: none;
+      border-radius: 8px;
+      color: white;
+      transition: background 0.3s ease;
+    }
+    #restartBtn:hover {
+      background: #d32f2f;
+    }
+  </style>
+</head>
+<body>
+  <video class="input_video" autoplay></video>
+  <canvas class="output_canvas" width="640" height="480"></canvas>
+
+  <div id="gameOverScreen">
+    ¡Perdiste!<br>
+    <span id="finalScore" style="font-size: 2rem; color: #FFD700;">Puntos: 0</span>
+    <button id="restartBtn">Reiniciar</button>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+
+  <script>
+    const videoElement = document.querySelector('.input_video');
+    const canvasElement = document.querySelector('.output_canvas');
+    const ctx = canvasElement.getContext('2d');
+    const gameOverScreen = document.getElementById('gameOverScreen');
+    const restartBtn = document.getElementById('restartBtn');
+
+    const canvasWidth = 640;
+    const canvasHeight = 480;
+
+    // Ajustamos el tamaño para todo
+    canvasElement.width = canvasWidth;
+    canvasElement.height = canvasHeight;
+
+    // Estado del juego
+    let gameOver = false;
+    let score = 0;
+    let level = 1;
+    let lives = 3;
+    let highScore = localStorage.getItem('highScore') || 0;
+    let enemySpawnRate = 1500;
+    let powerUps = [];
+    let particles = [];
+    let stars = [];
+    let isPaused = false;
+    let lifeMessage = '';
+    let lifeMessageTime = 0;
+    
+    // Sistema de audio
+    const audioContext = new (window.AudioContext || window.webkitAudioContext)();
+    
+    function playSound(frequency, duration, type = 'sine') {
+      const oscillator = audioContext.createOscillator();
+      const gainNode = audioContext.createGain();
+      
+      oscillator.connect(gainNode);
+      gainNode.connect(audioContext.destination);
+      
+      oscillator.frequency.setValueAtTime(frequency, audioContext.currentTime);
+      oscillator.type = type;
+      
+      gainNode.gain.setValueAtTime(0.1, audioContext.currentTime);
+      gainNode.gain.exponentialRampToValueAtTime(0.01, audioContext.currentTime + duration);
+      
+      oscillator.start(audioContext.currentTime);
+      oscillator.stop(audioContext.currentTime + duration);
+    }
+
+    // Función para dibujar cohete con SVG
+    function drawRocket(ctx, x, y, width, height) {
+      ctx.save();
+      ctx.fillStyle = '#FF6B35';
+      // Cuerpo del cohete
+      ctx.fillRect(x + width*0.3, y + height*0.2, width*0.4, height*0.6);
+      // Punta del cohete
+      ctx.beginPath();
+      ctx.moveTo(x + width*0.5, y);
+      ctx.lineTo(x + width*0.3, y + height*0.2);
+      ctx.lineTo(x + width*0.7, y + height*0.2);
+      ctx.closePath();
+      ctx.fill();
+      // Aletas
+      ctx.fillStyle = '#FF4500';
+      ctx.fillRect(x + width*0.1, y + height*0.6, width*0.2, height*0.3);
+      ctx.fillRect(x + width*0.7, y + height*0.6, width*0.2, height*0.3);
+      // Llamas del motor
+      ctx.fillStyle = '#FFD700';
+      ctx.fillRect(x + width*0.35, y + height*0.8, width*0.1, height*0.2);
+      ctx.fillRect(x + width*0.55, y + height*0.8, width*0.1, height*0.2);
+      ctx.restore();
+    }
+
+    // Función para dibujar enemigo (asteroide)
+    function drawEnemy(ctx, x, y, width, height) {
+      ctx.save();
+      ctx.fillStyle = '#8B4513';
+      // Forma irregular del asteroide
+      ctx.beginPath();
+      ctx.ellipse(x + width*0.5, y + height*0.5, width*0.4, height*0.3, 0, 0, 2 * Math.PI);
+      ctx.fill();
+      ctx.fillStyle = '#A0522D';
+      ctx.beginPath();
+      ctx.ellipse(x + width*0.3, y + height*0.3, width*0.2, height*0.2, 0, 0, 2 * Math.PI);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.ellipse(x + width*0.7, y + height*0.6, width*0.15, height*0.15, 0, 0, 2 * Math.PI);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    const rocket = {
+      x: canvasWidth / 2,
+      y: canvasHeight - 100,
+      width: 60,
+      height: 80,
+      shield: false,
+      shieldTime: 0,
+      multiShot: false,
+      multiShotTime: 0
+    };
+
+    // Disparos que salen del cohete
+    const bullets = [];
+
+    // Enemigos (objetos que caen desde arriba)
+    const enemies = [];
+
+    // Variables para la mano
+    let fingerUp = false;
+    let targetX = rocket.x;
+    let targetY = rocket.y;
+    let handLandmarks = null;
+
+    // Inicializar estrellas de fondo
+    function initStars() {
+      for (let i = 0; i < 100; i++) {
+        stars.push({
+          x: Math.random() * canvasWidth,
+          y: Math.random() * canvasHeight,
+          speed: 0.5 + Math.random() * 2,
+          size: Math.random() * 2
+        });
+      }
+    }
+
+    // Función para crear enemigos nuevos
+    function spawnEnemy() {
+      if (gameOver || isPaused) return;
+      const x = Math.random() * (canvasWidth - 50);
+      const enemyType = Math.random();
+      let enemy;
+      
+      if (enemyType < 0.7) {
+        // Enemigo normal
+        enemy = {
+          x: x, y: -50, width: 50, height: 50,
+          speed: 2 + Math.random() * 3, type: 'normal', points: 10, hp: 1
+        };
+      } else if (enemyType < 0.9) {
+        // Enemigo rápido
+        enemy = {
+          x: x, y: -50, width: 35, height: 35,
+          speed: 4 + Math.random() * 4, type: 'fast', points: 20, hp: 1
+        };
+      } else {
+        // Enemigo grande
+        enemy = {
+          x: x, y: -50, width: 70, height: 70,
+          speed: 1 + Math.random() * 2, type: 'big', points: 50, hp: 3
+        };
+      }
+      enemies.push(enemy);
+    }
+
+    // Función para crear power-ups
+    function spawnPowerUp() {
+      if (gameOver || isPaused || Math.random() > 0.3) return;
+      const x = Math.random() * (canvasWidth - 30);
+      const powerType = Math.random();
+      let powerUp;
+      
+      if (powerType < 0.4) {
+        powerUp = { x: x, y: -30, width: 30, height: 30, speed: 2, type: 'shield' };
+      } else if (powerType < 0.8) {
+        powerUp = { x: x, y: -30, width: 30, height: 30, speed: 2, type: 'multishot' };
+      } else {
+        powerUp = { x: x, y: -30, width: 30, height: 30, speed: 2, type: 'life' };
+      }
+      powerUps.push(powerUp);
+    }
+
+    // Función para crear partículas de explosión
+    function createExplosion(x, y) {
+      for (let i = 0; i < 8; i++) {
+        particles.push({
+          x: x, y: y,
+          vx: (Math.random() - 0.5) * 8,
+          vy: (Math.random() - 0.5) * 8,
+          life: 30,
+          maxLife: 30
+        });
+      }
+    }
+
+    let enemySpawner = setInterval(spawnEnemy, enemySpawnRate);
+    let powerUpSpawner = setInterval(spawnPowerUp, 8000);
+    
+    initStars();
+
+    // Función para disparar (crea una bala)
+    function shoot() {
+      if (gameOver || isPaused) return;
+      
+      // Sonido de disparo
+      playSound(800, 0.1, 'square');
+      
+      if (rocket.multiShot) {
+        // Disparo múltiple
+        bullets.push({
+          x: rocket.x + rocket.width / 2 - 5,
+          y: rocket.y,
+          width: 10, height: 20, speed: 7
+        });
+        bullets.push({
+          x: rocket.x + rocket.width / 4 - 5,
+          y: rocket.y,
+          width: 10, height: 20, speed: 7
+        });
+        bullets.push({
+          x: rocket.x + (rocket.width * 3/4) - 5,
+          y: rocket.y,
+          width: 10, height: 20, speed: 7
+        });
+      } else {
+        // Disparo normal
+        bullets.push({
+          x: rocket.x + rocket.width / 2 - 5,
+          y: rocket.y,
+          width: 10,
+          height: 20,
+          speed: 7
+        });
+      }
+    }
+
+    let canShoot = true;
+
+    // MediaPipe Hands setup - con opciones para mejor velocidad y precisión
+    const hands = new Hands({
+      locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+    });
+
+    hands.setOptions({
+      maxNumHands: 1,
+      modelComplexity: 0,  // reduce un poco para ganar velocidad
+      minDetectionConfidence: 0.5,
+      minTrackingConfidence: 0.5
+    });
+
+    hands.onResults(onHandsResults);
+
+    // Cámara con resolución 640x480 y frameRate alto
+    const camera = new Camera(videoElement, {
+      onFrame: async () => {
+        await hands.send({ image: videoElement });
+      },
+      width: canvasWidth,
+      height: canvasHeight,
+      fps: 60
+    });
+
+    camera.start();
+
+    function onHandsResults(results) {
+      if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+        const landmarks = results.multiHandLandmarks[0];
+        handLandmarks = landmarks;
+
+        // Invertir X para efecto espejo corregido:
+        targetX = canvasWidth - (landmarks[8].x * canvasWidth);
+        
+        // Agregar movimiento vertical (Y)
+        targetY = landmarks[8].y * canvasHeight;
+
+        fingerUp = landmarks[8].y < landmarks[6].y;
+      } else {
+        fingerUp = false;
+        handLandmarks = null;
+      }
+    }
+
+    function rectCollision(a, b) {
+      return (
+        a.x < b.x + b.width &&
+        a.x + a.width > b.x &&
+        a.y < b.y + b.height &&
+        a.y + a.height > b.y
+      );
+    }
+
+    function enemyHitsHand(enemy, landmarks) {
+      if (!landmarks) return false;
+
+      // Solo usar puntos clave de la mano para detección más precisa
+      const keyPoints = [
+        landmarks[4],  // pulgar
+        landmarks[8],  // índice
+        landmarks[12], // medio
+        landmarks[16], // anular
+        landmarks[20], // meñique
+        landmarks[0],  // muñeca
+      ];
+
+      // Verificar si algún punto de la mano está dentro del enemigo
+      for (const lm of keyPoints) {
+        const handX = canvasWidth - (lm.x * canvasWidth); // Invertir X para espejo
+        const handY = lm.y * canvasHeight;
+        
+        // Verificar si este punto específico está dentro del enemigo
+        if (handX >= enemy.x && handX <= enemy.x + enemy.width &&
+            handY >= enemy.y && handY <= enemy.y + enemy.height) {
+          return true;
+        }
+      }
+      
+      return false;
+    }
+
+    function gameLoop() {
+      if (gameOver) return;
+
+      ctx.clearRect(0, 0, canvasWidth, canvasHeight);
+
+      // Mover cohete suavemente hacia targetX y targetY
+      const dx = targetX - rocket.x - rocket.width / 2;
+      const dy = targetY - rocket.y - rocket.height / 2;
+      
+      rocket.x += dx * 0.3; // movimiento horizontal
+      rocket.y += dy * 0.3; // movimiento vertical
+
+      // Mantener el cohete dentro de los límites de la pantalla
+      rocket.x = Math.max(0, Math.min(rocket.x, canvasWidth - rocket.width));
+      rocket.y = Math.max(0, Math.min(rocket.y, canvasHeight - rocket.height));
+
+      // Dibujar cohete
+      drawRocket(ctx, rocket.x, rocket.y, rocket.width, rocket.height);
+      
+      // Dibujar escudo si está activo
+      if (rocket.shield) {
+        ctx.strokeStyle = '#00aaff';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(rocket.x + rocket.width/2, rocket.y + rocket.height/2, rocket.width/2 + 10, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      // Mostrar interfaz de usuario
+       ctx.fillStyle = '#ffffff';
+       ctx.font = '20px Arial';
+       ctx.fillText(`Puntuación: ${score}`, 10, 30);
+       ctx.fillText(`Nivel: ${level}`, 10, 60);
+       ctx.fillText(`Vidas: ${lives}`, 10, 90);
+       ctx.fillText(`Record: ${highScore}`, 10, 120);
+       
+       // Instrucciones para el jugador
+       if (!handLandmarks) {
+         ctx.fillStyle = 'rgba(255, 255, 255, 0.8)';
+         ctx.font = '24px Arial';
+         ctx.textAlign = 'center';
+         ctx.fillText('Muestra tu mano a la cámara para jugar', canvasWidth/2, canvasHeight/2);
+         ctx.font = '18px Arial';
+         ctx.fillText('Mueve la mano para controlar la nave', canvasWidth/2, canvasHeight/2 + 40);
+         ctx.fillText('Levanta el dedo índice para disparar', canvasWidth/2, canvasHeight/2 + 70);
+         ctx.fillText('Presiona ESPACIO para pausar', canvasWidth/2, canvasHeight/2 + 100);
+         ctx.textAlign = 'left';
+       }
+      
+      // Mostrar efectos activos
+      if (rocket.shield) {
+        ctx.fillStyle = '#00aaff';
+        ctx.fillText(`Escudo: ${Math.ceil(rocket.shieldTime/60)}s`, canvasWidth - 150, 30);
+      }
+      if (rocket.multiShot) {
+        ctx.fillStyle = '#ffaa00';
+        ctx.fillText(`Multi-disparo: ${Math.ceil(rocket.multiShotTime/60)}s`, canvasWidth - 200, 60);
+      }
+      
+      // Verificar subida de nivel
+      const newLevel = Math.floor(score / 500) + 1;
+      if (newLevel > level) {
+        level = newLevel;
+        enemySpawnRate = Math.max(500, 1500 - (level * 100));
+        clearInterval(enemySpawner);
+        enemySpawner = setInterval(spawnEnemy, enemySpawnRate);
+      }
+
+      for (let i = bullets.length - 1; i >= 0; i--) {
+        const b = bullets[i];
+        b.y -= b.speed;
+
+        if (b.y + b.height < 0) {
+          bullets.splice(i, 1);
+          continue;
+        }
+        ctx.fillStyle = 'yellow';
+        ctx.fillRect(b.x, b.y, b.width, b.height);
+      }
+
+      // Dibujar estrellas de fondo
+      drawStars();
+
+      // Actualizar estrellas
+      stars.forEach(star => {
+        star.y += star.speed;
+        if (star.y > canvasHeight) {
+          star.y = 0;
+          star.x = Math.random() * canvasWidth;
+        }
+      });
+
+      // Actualizar power-ups
+      for (let i = powerUps.length - 1; i >= 0; i--) {
+        const p = powerUps[i];
+        p.y += p.speed;
+        
+        if (p.y > canvasHeight) {
+          powerUps.splice(i, 1);
+          continue;
+        }
+        
+        // Verificar colisión con cohete
+         if (rectCollision(rocket, p)) {
+           // Sonido de power-up
+           playSound(1200, 0.3, 'sine');
+           
+           if (p.type === 'shield') {
+             rocket.shield = true;
+             rocket.shieldTime = 300; // 5 segundos a 60fps
+           } else if (p.type === 'multishot') {
+             rocket.multiShot = true;
+             rocket.multiShotTime = 600; // 10 segundos a 60fps
+           } else if (p.type === 'life') {
+             lives++;
+           }
+           powerUps.splice(i, 1);
+         }
+      }
+      
+      // Actualizar partículas
+      for (let i = particles.length - 1; i >= 0; i--) {
+        const p = particles[i];
+        p.x += p.vx;
+        p.y += p.vy;
+        p.life--;
+        
+        if (p.life <= 0) {
+          particles.splice(i, 1);
+        }
+      }
+      
+      // Actualizar efectos del cohete
+      if (rocket.shieldTime > 0) {
+        rocket.shieldTime--;
+        if (rocket.shieldTime <= 0) {
+          rocket.shield = false;
+        }
+      }
+      
+      if (rocket.multiShotTime > 0) {
+        rocket.multiShotTime--;
+        if (rocket.multiShotTime <= 0) {
+          rocket.multiShot = false;
+        }
+      }
+
+      for (let i = enemies.length - 1; i >= 0; i--) {
+        const e = enemies[i];
+        e.y += e.speed;
+
+        if (e.y > canvasHeight) {
+          enemies.splice(i, 1);
+          continue;
+        }
+
+        let hitByBullet = false;
+        for (let j = bullets.length - 1; j >= 0; j--) {
+          if (rectCollision(e, bullets[j])) {
+            hitByBullet = true;
+            bullets.splice(j, 1);
+            break;
+          }
+        }
+        if (hitByBullet) {
+          e.hp--;
+           if (e.hp <= 0) {
+             // Sonido de explosión
+             playSound(200, 0.3, 'sawtooth');
+             createExplosion(e.x + e.width/2, e.y + e.height/2);
+             enemies.splice(i, 1);
+             score += e.points;
+             continue;
+           } else {
+             // Sonido de impacto
+             playSound(400, 0.1, 'square');
+           }
+        }
+
+        if (enemyHitsHand(e, handLandmarks)) {
+          console.log('¡Colisión detectada!');
+          if (!rocket.shield) {
+            console.log('Sin escudo - llamando endGame()');
+            endGame();
+            return;
+          } else {
+            console.log('Con escudo - destruyendo enemigo');
+            // Si tiene escudo, destruir enemigo y quitar escudo
+            createExplosion(e.x + e.width/2, e.y + e.height/2);
+            enemies.splice(i, 1);
+            rocket.shield = false;
+            rocket.shieldTime = 0;
+            continue;
+          }
+        }
+
+        // Dibujar enemigo
+        if (e.type === 'normal') {
+          ctx.fillStyle = '#ff4444';
+        } else if (e.type === 'fast') {
+          ctx.fillStyle = '#ff8800';
+        } else if (e.type === 'big') {
+          ctx.fillStyle = '#aa0000';
+        }
+        ctx.fillRect(e.x, e.y, e.width, e.height);
+        
+        // Mostrar HP para enemigos grandes
+        if (e.type === 'big' && e.hp > 1) {
+          ctx.fillStyle = '#ffffff';
+          ctx.font = '12px Arial';
+          ctx.fillText(e.hp, e.x + e.width/2 - 5, e.y + e.height/2 + 5);
+        }
+      }
+
+      // Dibujar power-ups
+       drawPowerUps();
+
+       // Dibujar partículas
+       drawParticles();
+       
+       // Mostrar mensaje de vida perdida (sin bloquear el juego)
+       if (lifeMessageTime > 0) {
+         lifeMessageTime--;
+         ctx.fillStyle = 'rgba(255, 0, 0, 0.6)';
+         ctx.fillRect(canvasWidth/2 - 200, canvasHeight/2 - 60, 400, 120);
+         ctx.strokeStyle = '#ffffff';
+         ctx.lineWidth = 2;
+         ctx.strokeRect(canvasWidth/2 - 200, canvasHeight/2 - 60, 400, 120);
+         ctx.fillStyle = '#ffffff';
+         ctx.font = '24px Arial';
+         ctx.textAlign = 'center';
+         ctx.fillText(lifeMessage, canvasWidth/2, canvasHeight/2 - 10);
+         ctx.font = '16px Arial';
+         ctx.fillText('El juego continúa...', canvasWidth/2, canvasHeight/2 + 20);
+         ctx.textAlign = 'left';
+       }
+       
+       // Mostrar pausa si está activa
+       if (isPaused) {
+         ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+         ctx.fillRect(0, 0, canvasWidth, canvasHeight);
+         ctx.fillStyle = '#ffffff';
+         ctx.font = '48px Arial';
+         ctx.textAlign = 'center';
+         ctx.fillText('PAUSA', canvasWidth/2, canvasHeight/2);
+         ctx.font = '24px Arial';
+         ctx.fillText('Presiona ESPACIO para continuar', canvasWidth/2, canvasHeight/2 + 60);
+         ctx.textAlign = 'left';
+         return;
+       }
+
+    function drawStars() {
+       ctx.fillStyle = '#ffffff';
+       stars.forEach(star => {
+         ctx.beginPath();
+         ctx.arc(star.x, star.y, star.size, 0, Math.PI * 2);
+         ctx.fill();
+       });
+     }
+
+     function drawPowerUps() {
+      powerUps.forEach(powerUp => {
+        if (powerUp.type === 'shield') {
+          ctx.fillStyle = '#00aaff';
+        } else if (powerUp.type === 'multishot') {
+          ctx.fillStyle = '#ffaa00';
+        } else if (powerUp.type === 'life') {
+          ctx.fillStyle = '#00ff00';
+        }
+        ctx.fillRect(powerUp.x, powerUp.y, powerUp.width, powerUp.height);
+        
+        // Símbolo del power-up
+        ctx.fillStyle = '#ffffff';
+        ctx.font = '16px Arial';
+        if (powerUp.type === 'shield') {
+          ctx.fillText('🛡', powerUp.x + 5, powerUp.y + 20);
+        } else if (powerUp.type === 'multishot') {
+          ctx.fillText('⚡', powerUp.x + 5, powerUp.y + 20);
+        } else if (powerUp.type === 'life') {
+          ctx.fillText('❤', powerUp.x + 5, powerUp.y + 20);
+        }
+      });
+    }
+
+    function drawParticles() {
+      particles.forEach(particle => {
+        const alpha = particle.life / particle.maxLife;
+        ctx.fillStyle = `rgba(255, 255, 0, ${alpha})`;
+        ctx.fillRect(particle.x - 2, particle.y - 2, 4, 4);
+      });
+    }
+
+      // Opcional: Dibujar puntos de detección de la mano (para debug)
+      if (handLandmarks) {
+        const keyPoints = [
+          handLandmarks[4],  // pulgar
+          handLandmarks[8],  // índice
+          handLandmarks[12], // medio
+          handLandmarks[16], // anular
+          handLandmarks[20], // meñique
+          handLandmarks[0],  // muñeca
+        ];
+
+        // Dibujar cada punto clave de la mano
+        ctx.fillStyle = 'rgba(0, 255, 0, 0.8)';
+        for (const lm of keyPoints) {
+          const x = canvasWidth - (lm.x * canvasWidth);
+          const y = lm.y * canvasHeight;
+          
+          ctx.beginPath();
+          ctx.arc(x, y, 8, 0, 2 * Math.PI);
+          ctx.fill();
+        }
+      }
+
+      if (fingerUp && canShoot) {
+        shoot();
+        canShoot = false;
+        setTimeout(() => { canShoot = true; }, 350);
+      }
+
+      // Continuar el bucle de animación siempre
+       requestAnimationFrame(gameLoop);
+    }
+
+    function endGame() {
+      console.log('endGame() llamada - vidas actuales:', lives);
+      if (lives > 1) {
+        lives--;
+        console.log('Vida perdida - vidas restantes:', lives);
+        // Sonido de daño
+        playSound(150, 0.5, 'sawtooth');
+        // Mostrar mensaje de vida perdida
+        lifeMessage = `¡Vida perdida! Vidas restantes: ${lives}`;
+        lifeMessageTime = 180; // 3 segundos a 60fps
+        console.log('Mensaje configurado:', lifeMessage, 'Tiempo:', lifeMessageTime);
+        // Resetear efectos del cohete
+        rocket.shield = false;
+        rocket.shieldTime = 0;
+        rocket.multiShot = false;
+        rocket.multiShotTime = 0;
+        // Crear explosión en la posición del cohete
+        createExplosion(rocket.x + rocket.width/2, rocket.y + rocket.height/2);
+        return;
+      }
+      
+      gameOver = true;
+      // Sonido de game over
+      playSound(100, 1, 'triangle');
+      clearInterval(enemySpawner);
+      clearInterval(powerUpSpawner);
+      
+      // Actualizar record personal
+      const isNewRecord = score > highScore;
+      if (isNewRecord) {
+        highScore = score;
+        localStorage.setItem('highScore', highScore);
+      }
+      
+      document.getElementById('finalScore').textContent = `Puntuación Final: ${score}`;
+      if (isNewRecord) {
+        document.getElementById('finalScore').innerHTML += '<br><span style="color: gold;">¡NUEVO RECORD!</span>';
+      }
+      gameOverScreen.style.display = 'flex';
+    }
+
+    restartBtn.addEventListener('click', () => {
+      // Reiniciar variables del juego
+      gameOver = false;
+      score = 0;
+      level = 1;
+      lives = 3;
+      enemySpawnRate = 1500;
+      enemies.length = 0;
+      bullets.length = 0;
+      powerUps.length = 0;
+      particles.length = 0;
+      rocket.x = canvasWidth / 2;
+      rocket.y = canvasHeight - 100;
+      rocket.shield = false;
+      rocket.shieldTime = 0;
+      rocket.multiShot = false;
+      rocket.multiShotTime = 0;
+      fingerUp = false;
+      handLandmarks = null;
+      targetX = rocket.x;
+      targetY = rocket.y;
+      canShoot = true;
+      isPaused = false;
+      lifeMessage = '';
+      lifeMessageTime = 0;
+      
+      // Ocultar pantalla de game over
+      gameOverScreen.style.display = 'none';
+      
+      // Reiniciar spawners
+      clearInterval(enemySpawner);
+      clearInterval(powerUpSpawner);
+      enemySpawner = setInterval(spawnEnemy, enemySpawnRate);
+      powerUpSpawner = setInterval(spawnPowerUp, 8000);
+      
+      // Reinicializar estrellas
+      stars.length = 0;
+      initStars();
+      
+      gameLoop();
+    });
+    
+    // Funcionalidad de pausa
+    document.addEventListener('keydown', function(e) {
+      if (e.code === 'Space' && !gameOver) {
+        e.preventDefault();
+        isPaused = !isPaused;
+      }
+    });
+
+    gameLoop();
+  </script>
+</body>
+</html>
